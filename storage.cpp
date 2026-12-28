@@ -168,6 +168,48 @@ void showState(std::ostream &out, const State &state)
     }
 }
 
+static void showPages(std::ostream &out, const char *label, size_t tick,
+                      const FrameInfo *owners, const uint8_t *data, size_t count)
+{
+    constexpr char digits[] = "0123456789ABCDEF";
+    out << "Tick " << tick << '\n' << std::setw(5) << label << "  PID  Page ";
+    for (size_t offset = 0; offset < PAGE_SIZE; ++offset) {
+        out << ' ' << digits[offset >> 4] << digits[offset & 15];
+    }
+    out << '\n';
+    for (size_t index = 0; index < count; ++index) {
+        const auto &owner = owners[index];
+        out << std::setw(5) << index << "  ";
+        if (owner.pid == 0) {
+            out << "Free      ";
+        } else {
+            out << std::setw(3) << owner.pid << "  " << std::setw(4) << owner.page << ' ';
+        }
+        for (size_t offset = 0; offset < PAGE_SIZE; ++offset) {
+            uint8_t value = data[index * PAGE_SIZE + offset];
+            out << ' ' << digits[value >> 4] << digits[value & 15];
+        }
+        out << '\n';
+    }
+}
+
+void showMemory(std::ostream &out, const Snapshot &snapshot)
+{
+    showPages(out, "Frame", snapshot.tick, snapshot.frames, snapshot.memory, FRAME_COUNT);
+}
+
+void showSwap(std::ostream &out, const State &state, const std::array<uint8_t, SWAP_SIZE> &swap)
+{
+    FrameInfo owners[SWAP_SLOT_COUNT]{};
+    for (size_t index = 0; index < state.processCount; ++index) {
+        const auto &process = state.processes[index];
+        for (size_t page = 0; page < process.pageCount; ++page) {
+            owners[process.pages[page].slot] = {process.pid, page};
+        }
+    }
+    showPages(out, "Slot", state.tick, owners, swap.data(), SWAP_SLOT_COUNT);
+}
+
 void showSnapshot(std::ostream &out, const SavedState &state)
 {
     const auto &snapshot = state.core;

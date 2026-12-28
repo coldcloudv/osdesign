@@ -25,5 +25,7 @@ bool saveSnapshot(const char *path, const SavedState &state);
 bool loadSnapshot(const char *path, SavedState &state);
 void showSnapshot(std::ostream &out, const SavedState &state);
 void showState(std::ostream &out, const State &state);
+void showMemory(std::ostream &out, const Snapshot &snapshot);
+void showSwap(std::ostream &out, const State &state, const std::array<uint8_t, SWAP_SIZE> &swap);
 
 #endif

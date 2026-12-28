@@ -99,7 +99,7 @@ typedef struct {
     int sliceEnded;
     int finished;
     int hadProcesses; /* Used when stopping. */
-    Snapshot snapshot; /* Before reclaiming a finished process or stopping. */
+    Snapshot snapshot; /* On inspect, or before reclaiming on finish or stop. */
     State state; /* On inspect, or before reclaiming on finish or stop. */
 } StepResult;
 

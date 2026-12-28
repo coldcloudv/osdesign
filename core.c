@@ -33,7 +33,7 @@ typedef struct {
 
 typedef struct {
     DiskIo disk;
-    PCB *readyHead;
+    PCB *readyHead; //RR算法仅一个就绪队列
     PCB *readyTail;
     PCB *current;
     unsigned ticksLeft;
@@ -41,8 +41,8 @@ typedef struct {
     unsigned nextPid;
     uint32_t frameMap;
     uint32_t swapMap;
-    Frame frames[FRAME_COUNT];
-    size_t fifo[FRAME_COUNT];
+    Frame frames[FRAME_COUNT]; 
+    size_t fifo[FRAME_COUNT]; //FIFO置换算法队列采用循环顺序表数据结构
     size_t fifoHead;
     size_t fifoCount;
     uint8_t memory[MEMORY_SIZE];
@@ -50,12 +50,13 @@ typedef struct {
 
 static Core core;
 
+//工具函数
 static uint32_t bit(size_t index)
 {
     return UINT32_C(1) << index;
 }
 
-static size_t findFree(uint32_t map, size_t count)
+static size_t findFree(uint32_t map, size_t count) //从bitmap中找到一个空闲位置，适用于位示图表示法，包括对换槽管理和页框管理
 {
     for (size_t index = 0; index < count; ++index) {
         if ((map & bit(index)) == 0) {
@@ -65,6 +66,7 @@ static size_t findFree(uint32_t map, size_t count)
     return count;
 }
 
+//具体操作函数
 static void enqueue(PCB *process)
 {
     process->next = NULL;
@@ -89,14 +91,14 @@ static PCB *dequeue(void)
     return process;
 }
 
-static void pushFrame(size_t frame)
+static void pushFrame(size_t frame) // FIFO 页框入队
 {
     size_t tail = (core.fifoHead + core.fifoCount) % FRAME_COUNT;
     core.fifo[tail] = frame;
     ++core.fifoCount;
 }
 
-static size_t popFrame(void)
+static size_t popFrame(void) //FIFO 页框出队
 {
     size_t frame = core.fifo[core.fifoHead];
     core.fifoHead = (core.fifoHead + 1) % FRAME_COUNT;
@@ -104,7 +106,7 @@ static size_t popFrame(void)
     return frame;
 }
 
-static void destroy(PCB *process)
+static void destroy(PCB *process) //销毁进程
 {
     /* Rotate once through the queue, keeping surviving frames in FIFO order. */
     size_t count = core.fifoCount;
@@ -127,7 +129,7 @@ static void destroy(PCB *process)
     free(process);
 }
 
-static void clearProcesses(void)
+static void clearProcesses(void) //全程序停止运行前销毁所有动态内存
 {
     if (core.current != NULL) {
         destroy(core.current);
@@ -150,12 +152,12 @@ int init(DiskIo disk)
     return 1;
 }
 
-int createProcess(size_t virtualSize, const Command *commands, size_t count)
+int createProcess(size_t virtualSize, const Command *commands, size_t count) //创建进程
 {
     PCB *process;
     size_t pageCount;
     const uint8_t zeroPage[PAGE_SIZE] = {0};
-
+    //校验
     if (core.disk.writePage == NULL || virtualSize == 0 ||
         virtualSize > MAX_VIRTUAL_SIZE || commands == NULL || count == 0 ||
         count > SIZE_MAX / sizeof(*commands) || core.nextPid > INT_MAX) {
@@ -167,11 +169,12 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count)
             return CREATE_INVALID;
         }
     }
-
+    //分配PCB
     process = calloc(1, sizeof(*process));
     if (process == NULL) {
         return CREATE_MEMORY;
     }
+    //分配指令内存以及页表，注意指令内存是连续空间，采用简便的实现
     process->virtualSize = virtualSize;
     pageCount = (process->virtualSize + PAGE_SIZE - 1) / PAGE_SIZE;
     process->pages = malloc(pageCount * sizeof(*process->pages));
@@ -180,7 +183,7 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count)
         destroy(process);
         return CREATE_MEMORY;
     }
-
+    //分配外存对换槽
     for (size_t page = 0; page < pageCount; ++page) {
         size_t slot = findFree(core.swapMap, SWAP_SLOT_COUNT);
         if (slot == SWAP_SLOT_COUNT) {
@@ -195,7 +198,7 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count)
         core.swapMap |= bit(slot);
         ++process->pageCount;
     }
-
+    //初始化指令
     for (size_t index = 0; index < count; ++index) {
         Command *node = &process->scriptHead[index];
         *node = (Command){commands[index].op, commands[index].address,
@@ -210,7 +213,7 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count)
     return process->pid;
 }
 
-static int loadPage(PCB *process, size_t page, StepResult *out)
+static int loadPage(PCB *process, size_t page, StepResult *out) //缺页中断
 {
     uint32_t *entry = &process->pages[page];
     size_t frame = findFree(core.frameMap, FRAME_COUNT);
@@ -242,7 +245,7 @@ static int loadPage(PCB *process, size_t page, StepResult *out)
     return 1;
 }
 
-static int accessMemory(PCB *process, const Command *cmd, StepResult *out)
+static int accessMemory(PCB *process, const Command *cmd, StepResult *out) //按照当前机器指令访存
 {
     size_t page = cmd->address / PAGE_SIZE;
     size_t offset = cmd->address % PAGE_SIZE;
@@ -261,7 +264,7 @@ static int accessMemory(PCB *process, const Command *cmd, StepResult *out)
     return 1;
 }
 
-static void capture(Snapshot *snapshot)
+static void capture(Snapshot *snapshot) //获取快照，快照和下面状态区别在于包括内存和外存中的数据
 {
     snapshot->tick = core.tick;
     snapshot->frameMap = core.frameMap;
@@ -275,7 +278,7 @@ static void capture(Snapshot *snapshot)
     }
 }
 
-static void captureProcess(State *state, const PCB *process)
+static void captureProcess(State *state, const PCB *process) //追加当前进程的状态以供输出
 {
     ProcessState *out = &state->processes[state->processCount++];
 
@@ -291,7 +294,7 @@ static void captureProcess(State *state, const PCB *process)
     }
 }
 
-static void inspect(State *state)
+static void inspect(State *state) //获取系统状态以供输出
 {
     state->tick = core.tick;
     state->frameMap = core.frameMap;
@@ -314,6 +317,7 @@ StepStatus step(StepAction action, StepResult *out)
     out->tick = core.tick;
     if (action == STEP_INSPECT) {
         inspect(&out->state);
+        capture(&out->snapshot);
         return STEP_INSPECTED;
     }
     if (action == STEP_STOP) {
@@ -323,6 +327,7 @@ StepStatus step(StepAction action, StepResult *out)
         clearProcesses();
         return STEP_STOPPED;
     }
+    //进程调度取得一个进程
     if (core.current == NULL) {
         core.current = dequeue();
         core.ticksLeft = TIME_SLICE;
@@ -331,7 +336,7 @@ StepStatus step(StepAction action, StepResult *out)
     if (process == NULL) {
         return STEP_IDLE;
     }
-
+    //执行进程下一条指令（访存指令）
     cmd = process->nextCmd;
     out->pid = process->pid;
     out->op = cmd->op;
@@ -343,7 +348,7 @@ StepStatus step(StepAction action, StepResult *out)
     out->tick = ++core.tick;
     process->nextCmd = cmd->next;
     --core.ticksLeft;
-    if (process->nextCmd == NULL) {
+    if (process->nextCmd == NULL) { //进程结束退出
         out->finished = 1;
         capture(&out->snapshot);
         inspect(&out->state);

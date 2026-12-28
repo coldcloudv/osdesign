@@ -102,7 +102,8 @@ static int run()
         std::cerr << "Unable to initialize " << SWAP_PATH << '\n';
         return 1;
     }
-    std::cout << "S  step | C <virtual bytes> <R address | W address value> ... | E  end\n";
+    std::cout << "S  step | C <virtual bytes> <R address | W address value> ... | E  end\n"
+              << "M  physical memory | D  swap contents\n";
     std::cout << "Bitmaps: 0 = free, 1 = occupied.\n";
     while (std::getline(std::cin, line)) {
         std::istringstream in(line);
@@ -115,8 +116,8 @@ static int run()
             showLiveState("C");
             continue;
         }
-        if ((action != "S" && action != "E") || (in >> extra)) {
-            std::cout << "Expected S, C <virtual bytes> <commands>, or E.\n";
+        if ((action != "S" && action != "E" && action != "M" && action != "D") || (in >> extra)) {
+            std::cout << "Expected S, C <virtual bytes> <commands>, M, D, or E.\n";
             continue;
         }
         if (action == "E") {
@@ -124,6 +125,20 @@ static int run()
         }
 
         StepResult result;
+        if (action == "M" || action == "D") {
+            step(STEP_INSPECT, &result);
+            if (action == "M") {
+                showMemory(std::cout, result.snapshot);
+            } else {
+                SavedState live;
+                if (disk.capture(result.snapshot, live)) {
+                    showSwap(std::cout, result.state, live.swap);
+                } else {
+                    std::cerr << "Unable to read the swap file.\n";
+                }
+            }
+            continue;
+        }
         const auto status = step(STEP_ADVANCE, &result);
         if (status == STEP_IDLE) {
             std::cout << "CPU idle.\n";
