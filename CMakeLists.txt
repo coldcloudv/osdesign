@@ -10,7 +10,7 @@ set_target_properties(vm PROPERTIES
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
-add_library(engine engine/vm.cpp)
+add_library(engine engine/vm.cpp engine/snapshot.cpp)
 target_include_directories(engine PUBLIC engine)
 target_compile_features(engine PUBLIC cxx_std_17)
 if(MSVC)
