@@ -3,6 +3,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <limits>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <share.h>
 namespace lab {
 using namespace std;
 Job parse(const string& line){
@@ -26,7 +31,13 @@ Machine::Machine(Config c): cfg(c){
     frames.resize(c.frames);
     ram.resize(c.bytes*c.frames);
     used.resize(c.slots);
-    disk.reset(tmpfile());
+    // Windows tmpfile() may target a non-writable drive root.
+    wchar_t dir[MAX_PATH+1]{},name[MAX_PATH+1]{};
+    DWORD len=GetTempPathW(MAX_PATH,dir);
+    if(!len||len>=MAX_PATH||!GetTempFileNameW(dir,L"pvm",0,name))
+        throw runtime_error("Cannot allocate temporary swap file");
+    disk.reset(_wfsopen(name,L"w+bTD",_SH_DENYRW));
+    if(!disk){DeleteFileW(name);throw runtime_error("Cannot open temporary swap file");}
     vector<unsigned char> zero(c.bytes*c.slots);
     if(!disk||fwrite(zero.data(),1,zero.size(),disk.get())!=zero.size()||fflush(disk.get()))
         throw runtime_error("Cannot create swap file");
@@ -47,7 +58,7 @@ int Machine::add(Job j){
     if(j.size<1||j.size>cfg.bytes*cfg.slots||j.ops.empty()||j.ops.size()>10000)
         throw invalid_argument("Invalid size or script length");
     for(auto op:j.ops)
-        if((op.type!='R'&&op.type!='W')||op.address<0||op.address>=j.size||op.value<0||op.value>255)
+        if((op.type!='R'&&op.type!='W')||op.address<0||(!cfg.trap && op.address>=j.size)||op.value<0||op.value>255)
             throw invalid_argument("Address or byte out of range");
     int count=(j.size+cfg.bytes-1)/cfg.bytes;
     Task task{j,{}};
@@ -56,8 +67,16 @@ int Machine::add(Job j){
     }
     if(count) throw runtime_error("Swap full");
     // Stage the reservation. No occupied slot is touched on a failed write.
-    array<unsigned char,128> zero{};
-    for(auto p:task.pages) io(p.slot,zero.data(),true);
+    vector<unsigned char> zero(task.pages.size()*cfg.bytes);
+    // Write each contiguous group once; publish slot ownership only after flush.
+    for(size_t a=0,b;a<task.pages.size();a=b){
+        b=a+1;
+        while(b<task.pages.size() && task.pages[b].slot==task.pages[b-1].slot+1)++b;
+        if(fseek(disk.get(),task.pages[a].slot*cfg.bytes,SEEK_SET)||
+           fwrite(zero.data(),cfg.bytes,b-a,disk.get())!=b-a)
+            throw runtime_error("Swap initialization failed");
+    }
+    if(fflush(disk.get()))throw runtime_error("Swap flush failed");
     for(auto p:task.pages) used[p.slot]=true;
     int id=nextPid++;
     tasks.emplace(id,move(task)); stats[id]={}; ready.push_back(id);
@@ -120,16 +139,36 @@ bool Machine::step(){
         int vpn=t.job.ops[t.pc].address/cfg.bytes;
         auto& p=t.pages[vpn];
         array<unsigned char,128> data{};
-        io(p.slot,data.data(),false);
+        // Clock may clear A bits during its scan. Roll them back if disk I/O fails.
+        int savedHand=hand;
+        array<bool,16> accessed{};
+        for(int j=0;j<cfg.frames;j++){
+            auto f=frames[j];
+            if(f.pid)accessed[j]=tasks.at(f.pid).pages[f.page].accessed;
+        }
         int f=victim();
         if(f>=0){
             auto old=frames[f];
             auto ptr=ram.data()+f*cfg.bytes;
+            try{
+                io(p.slot,data.data(),false);
+                if(old.pid){
+                    auto& prev=tasks.at(old.pid).pages[old.page];
+                    if(prev.dirty)io(prev.slot,ptr,true);
+                }
+            }catch(...){
+                hand=savedHand;
+                for(int j=0;j<cfg.frames;j++){
+                    auto fr=frames[j];
+                    if(fr.pid)tasks.at(fr.pid).pages[fr.page].accessed=accessed[j];
+                }
+                throw;
+            }
             string msg;
             if(old.pid){
                 auto& prev=tasks.at(old.pid).pages[old.page];
                 if(prev.dirty){
-                    io(prev.slot,ptr,true);
+
                     total.writes++; stats[old.pid].writes++;
                 }
                 msg=" · 淘汰 P"+to_string(old.pid)+"/"+to_string(old.page)+(prev.dirty?" 写回":" 干净");
@@ -156,6 +195,12 @@ bool Machine::step(){
     auto& st=stats[id];
     auto op=t.job.ops[t.pc];
     int v=op.address/cfg.bytes, off=op.address%cfg.bytes;
+    if(op.address>=t.job.size){
+        trace={id,op.address,v,off,-1,-1,op.value,op.type,"越界 · 终止进程"};
+        event("P"+to_string(id)+" 地址越界 "+to_string(op.address)+" ≥ "+to_string(t.job.size));
+        finish(id);
+        return true;
+    }
     auto& p=t.pages[v];
     trace={id,op.address,v,off,-1,-1,op.value,op.type,"页表"};
     if(!t.retry){total.accesses++;st.accesses++;}

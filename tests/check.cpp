@@ -1,6 +1,7 @@
 #include <fstream>
 #include <stdexcept>
 #include "vm.hpp"
+#undef NDEBUG
 #include <cassert>
 #include <iostream>
 using namespace lab;
@@ -49,6 +50,23 @@ int main(){
     try{Machine::load(L"test.pvm");}catch(const std::exception&){rejected=true;}
     assert(rejected);
     std::remove("test.pvm");
+    for(auto policy:{FIFO,LRU,CLOCK,ECLOCK,OPT}){
+        Config c;c.policy=policy;c.frames=2;c.slots=3;c.bytes=32;c.latency=3;
+        Machine small(c);
+        small.add(parse("C 65 W 0 11 R 32 R 64 R 0"));
+        auto before=small.state();
+        for(auto script:{"C 1 R 0","C 4 R 4","C 3 W 0 256","C 0 R 0","C 3"}){
+            bool invalid=false;
+            try{small.add(parse(script));}catch(const std::exception&){invalid=true;}
+            assert(invalid&&small.state()==before);
+        }
+        small.run();assert(small.trace.value==11);
+        small.add(parse("C 1 R 0"));small.run();assert(small.trace.value==0);
+    }
+    Config trap;trap.trap=true;
+    Machine guarded(trap);
+    guarded.add(parse("C 17 W 16 13 R 17"));
+    guarded.run();assert(guarded.trace.physical==-1 && guarded.total.accesses==1);
     Machine m;
     m.add(parse("C 144 W 5 77 R 16 R 32 R 48 R 64 R 80 R 96 R 112 R 128 R 5"));
     m.step();assert(m.pending.size()==1&&m.tasks.at(1).pc==0);

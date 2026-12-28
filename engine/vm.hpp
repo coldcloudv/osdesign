@@ -14,6 +14,7 @@ struct Config {
     int bytes=16, frames=8, slots=32, quantum=2, latency=2;
     Policy policy=FIFO;
     int tlb=4;
+    bool trap=false; // optionally demonstrate a runtime address exception
 };
 struct Op { char type; int address, value=0; };
 struct Job { int size; std::vector<Op> ops; };

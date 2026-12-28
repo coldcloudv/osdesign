@@ -147,6 +147,7 @@ void settings(){
     txt(580,527,600,"Clock+ 优先淘汰未访问的干净页。");
     txt(580,576,600,"OPT 使用未来引用，仅允许一个存活进程。");
     txt(580,625,600,"算例会加载指定配置；自定义参数请使用输入框。");
+    btn(580,686,270,draft.trap?"越界：运行时终止进程":"越界：创建时拒绝",[]{draft.trap=!draft.trap;},draft.trap);
     btn(22,696,190,"应用并重置",[]{if(replaceOK()){vm=Machine(draft);changed();note="新配置已生效";}},true);
     btn(226,696,140,"默认参数",[]{draft=Config{};});
 }
@@ -187,7 +188,7 @@ int preview(){
     auto old=SelectObject(dest,bitmap);example(0);for(int i=0;i<24;i++)stepOnce();selected=1;
     compare(true);
     for(tab=0;tab<4;tab++){
-        draw(dest);GdiFlush();
+        draw(dest);SetViewportOrgEx(dest,30,136,nullptr);SendMessageW(edit,WM_PRINTCLIENT,(WPARAM)dest,PRF_CLIENT);SetViewportOrgEx(dest,0,0,nullptr);GdiFlush();
         ofstream("preview"+to_string(tab)+".raw",ios::binary).write((char*)bits,W*H*4);
     }
     SelectObject(dest,old);DeleteObject(bitmap);DeleteDC(dest);ReleaseDC(win,base);return 0;

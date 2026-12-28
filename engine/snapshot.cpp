@@ -14,7 +14,7 @@ using namespace std;
 string Machine::state(){
     ostringstream o;
     o<<"PVM2 "<<cfg.bytes<<' '<<cfg.frames<<' '<<cfg.slots<<' '<<cfg.quantum<<' '
-     <<cfg.latency<<' '<<int(cfg.policy)<<' '<<cfg.tlb<<'\n';
+     <<cfg.latency<<' '<<int(cfg.policy)<<' '<<cfg.tlb<<' '<<cfg.trap<<'\n';
     size_t i=0;
     for(auto& h:history){
         if(h=="S"){o<<"S\n";continue;}
@@ -62,7 +62,7 @@ Machine Machine::load(const wstring& path){
     string original((istreambuf_iterator<char>(in)),{});
     istringstream input(original);
     string line,tag;Config c;int policy;
-    if(!(input>>tag>>c.bytes>>c.frames>>c.slots>>c.quantum>>c.latency>>policy>>c.tlb)
+    if(!(input>>tag>>c.bytes>>c.frames>>c.slots>>c.quantum>>c.latency>>policy>>c.tlb>>c.trap)
         ||tag!="PVM2"||policy<0||policy>OPT)throw runtime_error("Expected PVM2 snapshot");
     c.policy=Policy(policy);
     Machine temp(c);
