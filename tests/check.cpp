@@ -1,4 +1,7 @@
 #include <fstream>
+#include <filesystem>
+#include <chrono>
+#include <random>
 #include <stdexcept>
 #include "vm.hpp"
 #undef NDEBUG
@@ -33,23 +36,24 @@ int main(){
     Machine fast;fast.add(parse("C 16 W 0 13 R 0"));fast.run();
     assert(fast.total.hits==1 && fast.total.faults==1);
 
+    auto temp=std::filesystem::temp_directory_path()/("paging-test-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".pvm");
     Machine live;
     live.add(parse("C 32 W 1 87 R 1 R 18 R 1"));
     live.step();
     live.add(parse("C 32 W 1 99 R 1 R 25"));
     do{
-        live.save(L"test.pvm");
-        Machine copy=Machine::load(L"test.pvm");
+        live.save(temp.wstring());
+        Machine copy=Machine::load(temp.wstring());
         assert(copy.state()==live.state());
         if(!live.step())break;
         copy.step();
         assert(copy.state()==live.state()&&copy.log==live.log);
     }while(true);
-    std::ofstream("test.pvm",std::ios::app)<<"bad";
+    std::ofstream(temp,std::ios::app)<<"bad";
     bool rejected=false;
-    try{Machine::load(L"test.pvm");}catch(const std::exception&){rejected=true;}
+    try{Machine::load(temp.wstring());}catch(const std::exception&){rejected=true;}
     assert(rejected);
-    std::remove("test.pvm");
+    std::filesystem::remove(temp);
     for(auto policy:{FIFO,LRU,CLOCK,ECLOCK,OPT}){
         Config c;c.policy=policy;c.frames=2;c.slots=3;c.bytes=32;c.latency=3;
         Machine small(c);
@@ -67,6 +71,40 @@ int main(){
     Machine guarded(trap);
     guarded.add(parse("C 17 W 16 13 R 17"));
     guarded.run();assert(guarded.trace.physical==-1 && guarded.total.accesses==1);
+    // Independent per-process byte arrays serve as the reference memory.
+    std::mt19937 gen(27);
+    for(auto policy:{FIFO,LRU,CLOCK,ECLOCK,OPT}){
+        for(int k=0;k<12;k++){
+            Config cfg;cfg.frames=1+k%8;cfg.policy=policy;cfg.quantum=1+k%4;
+            cfg.bytes=16<<(k%4);cfg.tlb=k%6;cfg.latency=1+k%10;
+            Machine model(cfg);
+            int size=cfg.bytes*6-1;
+            std::vector<std::vector<int>> expected(5,std::vector<int>(size));
+            for(int i=0;i<(policy==OPT?1:4);i++){
+                Job job{size,{}};
+                for(int j=0;j<80;j++)
+                    job.ops.push_back({gen()%2?'R':'W',int(gen()%size),int(gen()%256)});
+                model.add(job);
+            }
+            while(model.step()){
+                assert(model.tick<10000);
+                auto t=model.trace;
+                if(t.frame>=0){
+                    auto& val=expected.at(t.pid).at(t.address);
+                    if(t.op=='W')val=t.value;
+                    else assert(t.value==val);
+                }
+                for(auto h:model.cache)
+                    assert(model.tasks.at(h.pid).pages.at(h.page).frame==h.frame);
+            }
+            assert(model.total.accesses==(policy==OPT?80:320));
+        }
+    }
+    Machine bytes;
+    bytes.add(parse("C 16 W 5 77 R 5"));
+    while(bytes.trace.frame<0)bytes.step();
+    assert(bytes.slotData(0)[5]==0 && bytes.ram[5]==77);
+    std::cout<<"PASS 60 deterministic randomized workloads"<<std::endl;
     Machine m;
     m.add(parse("C 144 W 5 77 R 16 R 32 R 48 R 64 R 80 R 96 R 112 R 128 R 5"));
     m.step();assert(m.pending.size()==1&&m.tasks.at(1).pc==0);

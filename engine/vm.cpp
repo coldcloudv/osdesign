@@ -49,6 +49,12 @@ void Machine::io(int slot,unsigned char* data,bool write){
        (write ? fwrite(data,cfg.bytes,1,f) : fread(data,cfg.bytes,1,f))!=1 ||
        (write && fflush(f))) throw runtime_error("Swap I/O failed");
 }
+vector<unsigned char> Machine::slotData(int slot){
+    if(slot<0||slot>=cfg.slots||!used[slot])throw invalid_argument("Unused swap slot");
+    vector<unsigned char> bytes(cfg.bytes);
+    io(slot,bytes.data(),false);
+    return bytes;
+}
 void Machine::event(string s){
     log.push_back("T"+to_string(tick)+"  "+s);
     if(log.size()>100) log.pop_front();

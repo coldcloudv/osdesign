@@ -112,3 +112,28 @@ void exportData(){
     out.close();if(!out)throw runtime_error("CSV write failed");
     note="统计已导出";
 }
+
+void inspectBytes(int id,int vpn){
+    pauseRun();
+    auto it=vm.tasks.find(id);
+    if(it==vm.tasks.end()||vpn>=(int)it->second.pages.size())return;
+    auto page=it->second.pages.at(vpn);
+    auto data=vm.slotData(page.slot);
+    wostringstream o;
+    o<<L"P"<<id<<L"    虚拟页 "<<vpn<<L"    "<<(page.dirty?L"已修改":L"干净")<<L"\n";
+    auto dump=[&](const unsigned char* bytes){
+        for(int n=0;n<vm.cfg.bytes;n++){
+            if(n%16==0)o<<L"\n";
+            o<<hex<<setw(2)<<setfill(L'0')<<int(bytes[n])<<L" ";
+        }
+        o<<dec<<L"\n";
+    };
+    if(page.frame>=0){
+        o<<L"\n物理页框 F"<<page.frame;
+        dump(vm.ram.data()+page.frame*vm.cfg.bytes);
+    }else o<<L"\n尚未驻留\n";
+    o<<L"\n交换槽 "<<page.slot;
+    dump(data.data());
+    o<<L"\n每行 16 字节，十六进制。脏页以物理页框为准。";
+    MessageBoxW(win,o.str().c_str(),L"页内容对照",MB_OK);
+}

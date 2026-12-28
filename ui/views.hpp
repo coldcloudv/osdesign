@@ -89,7 +89,7 @@ void row(int y,vector<string> cols,bool title=false){
     for(int i=0;i<(int)cols.size();i++)txt(23+w*i,y,w-2,cols[i],15,title,title,true);
 }
 void details(){
-    txt(22,260,1150,"进程与页表    /    点击进程选择，滚轮翻页。地址范围从 0 开始，D 为修改位，A 为访问位。",17,true);
+    txt(22,260,1150,"进程与页表    /    点击进程选择，滚轮翻页，点击页表行查看字节。D 为修改位，A 为访问位。",17,true);
     int base=max(1,selected-4);int i=0;
     int last=vm.stats.empty()?1:vm.stats.rbegin()->first;
     btn(22,304,46,"‹",[]{selected=max(1,selected-6);scroll=0;});
@@ -107,6 +107,8 @@ void details(){
     scroll=min(scroll,max(0,(int)t.pages.size()-10));
     for(int j=scroll;j<min(scroll+10,(int)t.pages.size());j++){
         auto p=t.pages[j];int f=p.frame;
+        int top=456+(j-scroll)*31;
+        buttons.push_back({{22,top,1174,top+31},[id=selected,j]{inspectBytes(id,j);}});
         row(456+(j-scroll)*31,{to_string(j),f>=0?"1":"0",f<0?"—":to_string(f),to_string(p.slot),
             to_string(p.accessed),to_string(p.dirty),f<0?"—":to_string(vm.frames[f].last),f<0?"—":to_string(vm.frames[f].arrived)});
     }

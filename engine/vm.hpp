@@ -65,6 +65,7 @@ public:
     int add(Job job);
     bool step();
     void run(int limit=1000000);
+    std::vector<unsigned char> slotData(int slot);
     std::string state();
     void save(const std::wstring& path);
     static Machine load(const std::wstring& path);
