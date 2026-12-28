@@ -10,3 +10,14 @@ set_target_properties(vm PROPERTIES
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
+add_library(engine engine/vm.cpp)
+target_include_directories(engine PUBLIC engine)
+target_compile_features(engine PUBLIC cxx_std_17)
+if(MSVC)
+  add_compile_options(/utf-8)
+  target_compile_options(engine PRIVATE /utf-8)
+endif()
+enable_testing()
+add_executable(check_vm tests/check.cpp)
+target_link_libraries(check_vm PRIVATE engine)
+add_test(NAME paging COMMAND check_vm)

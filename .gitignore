@@ -1,0 +1,4 @@
+/build/
+/vm-swap.bin
+/vm-snapshot.txt
+*.pvm
