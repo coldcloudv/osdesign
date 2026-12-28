@@ -39,7 +39,7 @@ static void advanceOne(Machine& m){
 }
 int main(){
     Machine m;
-    cout<<"C bytes R addr W addr value | S [ticks] | RUN | P | E\n"
+    cout<<"C bytes R addr W addr value | S [ticks] | RUN | P | SAVE path | LOAD path | E\n"
         <<"NEW FIFO/LRU/Clock/Clock+/OPT bytes frames slots quantum latency tlb trap(0/1)\n";
     string line,cmd;
     while(getline(cin,line)){
@@ -55,6 +55,12 @@ int main(){
                     throw invalid_argument("S 1..1000000");
                 while(n-- && !m.tasks.empty())advanceOne(m);
                 show(m);
+            }else if(cmd=="SAVE"||cmd=="LOAD"){
+                string file;getline(in>>ws,file);
+                if(file.empty())throw invalid_argument("Snapshot path required");
+                auto path=filesystem::u8path(file).wstring();
+                if(cmd=="SAVE"){m.save(path);cout<<"Saved T="<<m.tick<<"\n";}
+                else {m=Machine::load(path);show(m);}
             }else if(cmd=="NEW"){
                 string alg;Config c;
                 if(!(in>>alg>>c.bytes>>c.frames>>c.slots>>c.quantum>>c.latency>>c.tlb>>c.trap))
