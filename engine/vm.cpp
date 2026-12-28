@@ -43,6 +43,7 @@ void Machine::event(string s){
     if(log.size()>100) log.pop_front();
 }
 int Machine::add(Job j){
+    if(cfg.policy==OPT && !tasks.empty())throw invalid_argument("OPT: single process only");
     if(j.size<1||j.size>cfg.bytes*cfg.slots||j.ops.empty()||j.ops.size()>10000)
         throw invalid_argument("Invalid size or script length");
     for(auto op:j.ops)
@@ -79,14 +80,34 @@ void Machine::finish(int id){
     event("P"+to_string(id)+" 结束 · 页框及交换槽已回收");
 }
 int Machine::victim(){
-    int best=-1;
+    int best=-1,score=-1;
     for(int i=0;i<cfg.frames;i++){
         auto f=frames[i];
-        if(!f.pid) return i;
-        if(f.pinned) continue;
-        if(best<0 || f.arrived<frames[best].arrived) best=i;
+        if(!f.pid)return i;
+        if(f.pinned)continue;
+        int priority=tick-(cfg.policy==LRU ? f.last : f.arrived);
+        if(cfg.policy==OPT){
+            // Single-process offline baseline: farthest next reference.
+            const auto& t=tasks.at(f.pid);
+            int end=(int)t.job.ops.size(), k=t.pc+1;
+            while(k<end && t.job.ops[k].address/cfg.bytes!=f.page)++k;
+            priority=k;
+        }
+        if(best<0||priority>score){best=i;score=priority;}
     }
-    return best;
+    if(best<0 || (cfg.policy!=CLOCK && cfg.policy!=ECLOCK))return best;
+    // Clock+ first looks for clean unreferenced pages without clearing A.
+    for(int pass=0;;pass++){
+        bool clean=cfg.policy==ECLOCK && pass%2==0;
+        for(int j=0;j<cfg.frames;j++){
+            int i=hand;hand=(hand+1)%cfg.frames;
+            auto f=frames[i];
+            if(f.pinned)continue;
+            auto& p=tasks.at(f.pid).pages[f.page];
+            if(!p.accessed && (!clean||!p.dirty))return i;
+            if(!clean)p.accessed=false;
+        }
+    }
 }
 // One clock edge: at most one disk completion and one CPU reference.
 // A newly loaded frame stays pinned until the blocked instruction retries.
@@ -138,6 +159,7 @@ bool Machine::step(){
     auto& p=t.pages[v];
     trace={id,op.address,v,off,-1,-1,op.value,op.type,"页表"};
     if(!t.retry){total.accesses++;st.accesses++;}
+    auto hit=find_if(cache.begin(),cache.end(),[=](auto x){return x.pid==id && x.page==v;});
     if(p.frame<0){
         t.retry=true; total.faults++;st.faults++;
         pending.push_back({id,tick+cfg.latency});
@@ -145,8 +167,15 @@ bool Machine::step(){
         event("P"+to_string(id)+" 缺页 "+to_string(v)+" · 等待至 T"+to_string(tick+cfg.latency));
         return true;
     }
-    int f=p.frame;
+    int f=hit==cache.end()?p.frame:hit->frame;
     trace.via=t.retry?"调入后重试":"页表";
+    if(hit!=cache.end()){
+        ++st.hits;++total.hits;trace.via="TLB 命中";cache.erase(hit);
+    }
+    if(cfg.tlb){
+        cache.push_front({id,v,f});
+        if((int)cache.size()>cfg.tlb)cache.pop_back();
+    }
     t.retry=false;
     frames[f].pinned=false;frames[f].last=tick;p.accessed=true;
     trace.frame=f;trace.physical=f*cfg.bytes+off;
