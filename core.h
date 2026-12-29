@@ -8,16 +8,40 @@
 extern "C" {
 #endif
 
+/* 基础参数 */
 enum {
-    PAGE_SIZE = 16,
-    FRAME_COUNT = 8,
-    MEMORY_SIZE = PAGE_SIZE * FRAME_COUNT,
+    PAGE_BITS = 4,
+    FRAME_BITS = 3,
+    SLOT_BITS = 5,
     MAX_VIRTUAL_PAGES = 16,
-    MAX_VIRTUAL_SIZE = PAGE_SIZE * MAX_VIRTUAL_PAGES,
-    SWAP_SLOT_COUNT = 32,
-    SWAP_SIZE = PAGE_SIZE * SWAP_SLOT_COUNT,
+    MAX_PROCESS_COUNT = 64,
     TIME_SLICE = 2
 };
+
+/* 派生参数。页表项从低到高依次存放对换槽号、页框号和存在位。 */
+enum {
+    PAGE_SIZE = 1u << PAGE_BITS,
+    FRAME_COUNT = 1u << FRAME_BITS,
+    SWAP_SLOT_COUNT = 1u << SLOT_BITS,
+    MEMORY_SIZE = PAGE_SIZE * FRAME_COUNT,
+    MAX_VIRTUAL_SIZE = PAGE_SIZE * MAX_VIRTUAL_PAGES,
+    SWAP_SIZE = PAGE_SIZE * SWAP_SLOT_COUNT,
+    OFFSET_MASK = PAGE_SIZE - 1,
+    SLOT_MASK = SWAP_SLOT_COUNT - 1,
+    FRAME_MASK = (FRAME_COUNT - 1u) << SLOT_BITS,
+    PRESENT_MASK = 1u << (SLOT_BITS + FRAME_BITS),
+    WORD_BITS = 64,
+    FRAME_MAP_SIZE = (FRAME_COUNT - 1) / WORD_BITS + 1,
+    SLOT_MAP_SIZE = (SWAP_SLOT_COUNT - 1) / WORD_BITS + 1,
+    PID_MAP_SIZE = (MAX_PROCESS_COUNT - 1) / WORD_BITS + 1,
+    MAX_LIVE_PROCESSES = MAX_PROCESS_COUNT < SWAP_SLOT_COUNT
+                       ? (unsigned)MAX_PROCESS_COUNT : SWAP_SLOT_COUNT
+};
+
+static inline int testBit(const uint64_t *map, size_t index)
+{
+    return (int)((map[index / WORD_BITS] >> (index % WORD_BITS)) & 1u);
+}
 
 typedef struct Command {
     char op;
@@ -37,7 +61,8 @@ typedef enum {
     CREATE_INVALID = -1,
     CREATE_FULL = -2,
     CREATE_MEMORY = -3,
-    CREATE_IO = -4
+    CREATE_IO = -4,
+    CREATE_PID_FULL = -5
 } CreateError;
 
 typedef struct {
@@ -47,16 +72,16 @@ typedef struct {
 
 typedef struct {
     size_t tick;
-    uint32_t frameMap;
-    uint32_t swapMap;
+    uint64_t frameMap[FRAME_MAP_SIZE];
+    uint64_t swapMap[SLOT_MAP_SIZE];
     FrameInfo frames[FRAME_COUNT];
     uint8_t memory[MEMORY_SIZE];
 } Snapshot;
 
 typedef struct {
     uint8_t present;
-    uint8_t frame;
-    uint8_t slot;
+    uint32_t frame;
+    uint32_t slot;
 } PageState;
 
 typedef struct {
@@ -67,10 +92,10 @@ typedef struct {
 
 typedef struct {
     size_t tick;
-    uint32_t frameMap;
-    uint32_t swapMap;
+    uint64_t frameMap[FRAME_MAP_SIZE];
+    uint64_t swapMap[SLOT_MAP_SIZE];
     size_t processCount;
-    ProcessState processes[SWAP_SLOT_COUNT];
+    ProcessState processes[MAX_LIVE_PROCESSES];
 } State;
 
 typedef enum {

@@ -1,7 +1,9 @@
 #include "storage.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <iomanip>
+#include <sstream>
 #include <string>
 
 extern "C" {
@@ -77,12 +79,40 @@ static bool readHex(std::istream &in, uint8_t *bytes, size_t count)
     return true;
 }
 
+static bool readMap(std::istream &in, uint64_t *map, size_t count)
+{
+    std::string token;
+    for (size_t base = 0; base < count; base += WORD_BITS) {
+        if (!(in >> token)) {
+            return false;
+        }
+        uint64_t &word = map[base / WORD_BITS];
+        const char *end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, word);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            return false;
+        }
+        const size_t remaining = count - base;
+        if (remaining < WORD_BITS && (word >> remaining) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool saveSnapshot(const char *path, const SavedState &state)
 {
     const auto &snapshot = state.core;
     std::ofstream out(path);
     out << "OSVM1 " << PAGE_SIZE << ' ' << FRAME_COUNT << ' ' << SWAP_SLOT_COUNT << '\n'
-        << snapshot.tick << ' ' << snapshot.frameMap << ' ' << snapshot.swapMap << '\n';
+        << snapshot.tick;
+    for (uint64_t word : snapshot.frameMap) {
+        out << ' ' << word;
+    }
+    for (uint64_t word : snapshot.swapMap) {
+        out << ' ' << word;
+    }
+    out << '\n';
     for (const auto &frame : snapshot.frames) {
         out << frame.pid << ' ' << frame.page << '\n';
     }
@@ -103,16 +133,13 @@ bool loadSnapshot(const char *path, SavedState &state)
     if (!(in >> tag >> pageSize >> frameCount >> slotCount) ||
         tag != "OSVM1" || pageSize != PAGE_SIZE || frameCount != FRAME_COUNT ||
         slotCount != SWAP_SLOT_COUNT ||
-        !(in >> snapshot.tick >> snapshot.frameMap >> snapshot.swapMap)) {
-        return false;
-    }
-    if ((static_cast<uint64_t>(snapshot.frameMap) >> FRAME_COUNT) != 0 ||
-        (static_cast<uint64_t>(snapshot.swapMap) >> SWAP_SLOT_COUNT) != 0) {
+        !(in >> snapshot.tick) || !readMap(in, snapshot.frameMap, FRAME_COUNT) ||
+        !readMap(in, snapshot.swapMap, SWAP_SLOT_COUNT)) {
         return false;
     }
     for (size_t index = 0; index < FRAME_COUNT; ++index) {
         auto &frame = snapshot.frames[index];
-        const bool used = (snapshot.frameMap & (UINT32_C(1) << index)) != 0;
+        const bool used = testBit(snapshot.frameMap, index);
         if (!(in >> frame.pid >> frame.page) ||
             (used && (frame.pid <= 0 || frame.page >= MAX_VIRTUAL_PAGES)) ||
             (!used && (frame.pid != 0 || frame.page != 0))) {
@@ -131,10 +158,10 @@ bool loadSnapshot(const char *path, SavedState &state)
     return true;
 }
 
-static void showMap(std::ostream &out, uint32_t map, size_t count)
+static void showMap(std::ostream &out, const uint64_t *map, size_t count)
 {
     for (size_t index = 0; index < count; ++index) {
-        out << ((map >> index) & 1u);
+        out << testBit(map, index);
     }
     out << '\n';
 }
@@ -172,11 +199,13 @@ static void showPages(std::ostream &out, const char *label, size_t tick,
                       const FrameInfo *owners, const uint8_t *data, size_t count)
 {
     constexpr char digits[] = "0123456789ABCDEF";
-    out << "Tick " << tick << '\n' << std::setw(5) << label << "  PID  Page ";
+    const int width = std::max(2, (PAGE_BITS + 3) / 4);
+    std::ostringstream offsets;
+    offsets << std::hex << std::uppercase << std::setfill('0');
     for (size_t offset = 0; offset < PAGE_SIZE; ++offset) {
-        out << ' ' << digits[offset >> 4] << digits[offset & 15];
+        offsets << ' ' << std::setw(width) << offset;
     }
-    out << '\n';
+    out << "Tick " << tick << '\n' << std::setw(5) << label << "  PID  Page " << offsets.str() << '\n';
     for (size_t index = 0; index < count; ++index) {
         const auto &owner = owners[index];
         out << std::setw(5) << index << "  ";
@@ -187,7 +216,7 @@ static void showPages(std::ostream &out, const char *label, size_t tick,
         }
         for (size_t offset = 0; offset < PAGE_SIZE; ++offset) {
             uint8_t value = data[index * PAGE_SIZE + offset];
-            out << ' ' << digits[value >> 4] << digits[value & 15];
+            out << std::setw(width) << digits[value >> 4] << digits[value & 15];
         }
         out << '\n';
     }
@@ -226,7 +255,7 @@ void showSnapshot(std::ostream &out, const SavedState &state)
         }
     }
     for (size_t slot = 0; slot < SWAP_SLOT_COUNT; ++slot) {
-        if ((snapshot.swapMap & (UINT32_C(1) << slot)) != 0) {
+        if (testBit(snapshot.swapMap, slot)) {
             out << "Slot " << slot << "  ";
             writeHex(out, state.swap.data() + slot * PAGE_SIZE, PAGE_SIZE);
         }

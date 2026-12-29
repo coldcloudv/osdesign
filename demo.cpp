@@ -52,6 +52,9 @@ static void submit(std::istream &in)
     case CREATE_FULL:
         std::cout << "Insufficient free swap slots.\n";
         break;
+    case CREATE_PID_FULL:
+        std::cout << "No free process IDs.\n";
+        break;
     case CREATE_MEMORY:
         std::cerr << "Unable to allocate the process.\n";
         break;

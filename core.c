@@ -4,17 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum {
-    SLOT_BITS = 5,
-    FRAME_BITS = 3,
-    SLOT_MASK = (1u << SLOT_BITS) - 1u,
-    FRAME_MASK = (1u << FRAME_BITS) - 1u,
-    PRESENT = 1u << (SLOT_BITS + FRAME_BITS)
-};
-
-_Static_assert(SWAP_SLOT_COUNT <= SLOT_MASK + 1u, "Increase SLOT_BITS");
-_Static_assert(FRAME_COUNT <= FRAME_MASK + 1u, "Increase FRAME_BITS");
-_Static_assert(SWAP_SLOT_COUNT <= 32 && FRAME_COUNT <= 32, "Increase bitmap width");
+_Static_assert(PAGE_BITS >= 0 && FRAME_BITS >= 0 && SLOT_BITS >= 0, "Invalid bit width");
+_Static_assert(SLOT_BITS + FRAME_BITS < 32, "Page table entry exceeds 32 bits");
+_Static_assert(MAX_VIRTUAL_PAGES > 0 && MAX_PROCESS_COUNT > 0 && TIME_SLICE > 0,
+               "Process limits and time slice must be positive");
+_Static_assert(MAX_VIRTUAL_PAGES <= INT_MAX / PAGE_SIZE &&
+               FRAME_COUNT <= INT_MAX / PAGE_SIZE && SWAP_SLOT_COUNT <= INT_MAX / PAGE_SIZE,
+               "Storage sizes must fit in C11 enum constants");
 
 typedef struct PCB {
     int pid;
@@ -38,9 +34,9 @@ typedef struct {
     PCB *current;
     unsigned ticksLeft;
     size_t tick;
-    unsigned nextPid;
-    uint32_t frameMap;
-    uint32_t swapMap;
+    uint64_t pidMap[PID_MAP_SIZE];
+    uint64_t frameMap[FRAME_MAP_SIZE];
+    uint64_t swapMap[SLOT_MAP_SIZE];
     Frame frames[FRAME_COUNT]; 
     size_t fifo[FRAME_COUNT]; //FIFO置换算法队列采用循环顺序表数据结构
     size_t fifoHead;
@@ -51,19 +47,40 @@ typedef struct {
 static Core core;
 
 //工具函数
-static uint32_t bit(size_t index)
+
+
+static void setBit(uint64_t *map, size_t index)
 {
-    return UINT32_C(1) << index;
+    map[index / WORD_BITS] |= UINT64_C(1) << (index % WORD_BITS);
 }
 
-static size_t findFree(uint32_t map, size_t count) //从bitmap中找到一个空闲位置，适用于位示图表示法，包括对换槽管理和页框管理
+static void clearBit(uint64_t *map, size_t index)
 {
-    for (size_t index = 0; index < count; ++index) {
-        if ((map & bit(index)) == 0) {
-            return index;
+    map[index / WORD_BITS] &= ~(UINT64_C(1) << (index % WORD_BITS));
+}
+
+static size_t findFree(const uint64_t *map, size_t count)
+{
+    for (size_t base = 0; base < count; base += WORD_BITS) {
+        if (map[base / WORD_BITS] == UINT64_MAX) {
+            continue;
+        }
+        for (size_t index = base; index < count && index < base + WORD_BITS; ++index) {
+            if (!testBit(map, index)) {
+                return index;
+            }
         }
     }
     return count;
+}
+
+static size_t allocBit(uint64_t *map, size_t count)
+{
+    size_t index = findFree(map, count);
+    if (index < count) {
+        setBit(map, index);
+    }
+    return index;
 }
 
 //具体操作函数
@@ -115,14 +132,17 @@ static void destroy(PCB *process) //销毁进程
         if (core.frames[frame].owner == process) {
             memset(core.memory + frame * PAGE_SIZE, 0, PAGE_SIZE);
             core.frames[frame] = (Frame){0};
-            core.frameMap &= ~bit(frame);
+            clearBit(core.frameMap, frame);
         } else {
             pushFrame(frame);
         }
     }
 
     for (size_t page = 0; page < process->pageCount; ++page) {
-        core.swapMap &= ~bit(process->pages[page] & SLOT_MASK);
+        clearBit(core.swapMap, process->pages[page] & SLOT_MASK);
+    }
+    if (process->pid > 0) {
+        clearBit(core.pidMap, (size_t)process->pid - 1);
     }
     free(process->scriptHead);
     free(process->pages);
@@ -148,7 +168,6 @@ int init(DiskIo disk)
     clearProcesses();
     core = (Core){0};
     core.disk = disk;
-    core.nextPid = 1;
     return 1;
 }
 
@@ -160,7 +179,7 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
     //校验
     if (core.disk.writePage == NULL || virtualSize == 0 ||
         virtualSize > MAX_VIRTUAL_SIZE || commands == NULL || count == 0 ||
-        count > SIZE_MAX / sizeof(*commands) || core.nextPid > INT_MAX) {
+        count > SIZE_MAX / sizeof(*commands)) {
         return CREATE_INVALID;
     }
     for (size_t index = 0; index < count; ++index) {
@@ -185,18 +204,17 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
     }
     //分配外存对换槽
     for (size_t page = 0; page < pageCount; ++page) {
-        size_t slot = findFree(core.swapMap, SWAP_SLOT_COUNT);
+        size_t slot = allocBit(core.swapMap, SWAP_SLOT_COUNT);
         if (slot == SWAP_SLOT_COUNT) {
             destroy(process);
             return CREATE_FULL;
         }
+        process->pages[page] = (uint32_t)slot;
+        ++process->pageCount;
         if (!core.disk.writePage(core.disk.context, slot, zeroPage)) {
             destroy(process);
             return CREATE_IO;
         }
-        process->pages[page] = (uint32_t)slot;
-        core.swapMap |= bit(slot);
-        ++process->pageCount;
     }
     //初始化指令
     for (size_t index = 0; index < count; ++index) {
@@ -207,7 +225,12 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
             node->next = node + 1;
         }
     }
-    process->pid = (int)core.nextPid++;
+    size_t pidIndex = allocBit(core.pidMap, MAX_PROCESS_COUNT);
+    if (pidIndex == MAX_PROCESS_COUNT) {
+        destroy(process);
+        return CREATE_PID_FULL;
+    }
+    process->pid = (int)pidIndex + 1;
     process->nextCmd = process->scriptHead;
     enqueue(process);
     return process->pid;
@@ -238,24 +261,24 @@ static int loadPage(PCB *process, size_t page, StepResult *out) //缺页中断
     }
 
     memcpy(core.memory + frame * PAGE_SIZE, incoming, PAGE_SIZE);
-    *entry = (*entry & SLOT_MASK) | ((uint32_t)frame << SLOT_BITS) | PRESENT;
+    *entry = (*entry & SLOT_MASK) | ((uint32_t)frame << SLOT_BITS) | PRESENT_MASK;
     core.frames[frame] = (Frame){process, page};
-    core.frameMap |= bit(frame);
+    setBit(core.frameMap, frame);
     pushFrame(frame);
     return 1;
 }
 
 static int accessMemory(PCB *process, const Command *cmd, StepResult *out) //按照当前机器指令访存
 {
-    size_t page = cmd->address / PAGE_SIZE;
-    size_t offset = cmd->address % PAGE_SIZE;
+    size_t page = cmd->address >> PAGE_BITS;
+    size_t offset = cmd->address & OFFSET_MASK;
     uint8_t *cell;
 
-    out->fault = (process->pages[page] & PRESENT) == 0;
+    out->fault = (process->pages[page] & PRESENT_MASK) == 0;
     if (out->fault && !loadPage(process, page, out)) {
         return 0;
     }
-    out->frame = (process->pages[page] >> SLOT_BITS) & FRAME_MASK;
+    out->frame = (process->pages[page] & FRAME_MASK) >> SLOT_BITS;
     cell = &core.memory[out->frame * PAGE_SIZE + offset];
     if (cmd->op == 'W') {
         *cell = cmd->value;
@@ -267,8 +290,8 @@ static int accessMemory(PCB *process, const Command *cmd, StepResult *out) //按
 static void capture(Snapshot *snapshot) //获取快照，快照和下面状态区别在于包括内存和外存中的数据
 {
     snapshot->tick = core.tick;
-    snapshot->frameMap = core.frameMap;
-    snapshot->swapMap = core.swapMap;
+    memcpy(snapshot->frameMap, core.frameMap, sizeof(core.frameMap));
+    memcpy(snapshot->swapMap, core.swapMap, sizeof(core.swapMap));
     memcpy(snapshot->memory, core.memory, MEMORY_SIZE);
     for (size_t frame = 0; frame < FRAME_COUNT; ++frame) {
         Frame mapping = core.frames[frame];
@@ -287,9 +310,9 @@ static void captureProcess(State *state, const PCB *process) //追加当前进�
     for (size_t page = 0; page < process->pageCount; ++page) {
         uint32_t entry = process->pages[page];
         out->pages[page] = (PageState){
-            (entry & PRESENT) != 0,
-            (uint8_t)((entry >> SLOT_BITS) & FRAME_MASK),
-            (uint8_t)(entry & SLOT_MASK)
+            (entry & PRESENT_MASK) != 0,
+            (entry & FRAME_MASK) >> SLOT_BITS,
+            entry & SLOT_MASK
         };
     }
 }
@@ -297,8 +320,8 @@ static void captureProcess(State *state, const PCB *process) //追加当前进�
 static void inspect(State *state) //获取系统状态以供输出
 {
     state->tick = core.tick;
-    state->frameMap = core.frameMap;
-    state->swapMap = core.swapMap;
+    memcpy(state->frameMap, core.frameMap, sizeof(core.frameMap));
+    memcpy(state->swapMap, core.swapMap, sizeof(core.swapMap));
     if (core.current != NULL) {
         captureProcess(state, core.current);
     }
