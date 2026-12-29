@@ -143,28 +143,45 @@ static Frame *popSNode(Frame **head) //单链表出栈
 static void onAllocate(Frame *f) //空闲页框被分配
 {
     pushBackNode(&core.usedHead, &core.usedTail, f);
-    if (core.policy == CLOCK && core.clockHand == NULL) {
-        core.clockHand = f;
+    switch (core.policy) {
+    case CLOCK:
+        if (core.clockHand == NULL) {
+            core.clockHand = f;
+        }
+        break;
+    default:
+        break;
     }
 }
 
 static void onReplace(Frame *f) //占用页框被换出
 {
-    if (core.policy == CLOCK) {
-        core.clockHand = f->next != NULL ? f->next : core.usedHead;
-    } else {
+    switch (core.policy) {
+    case FIFO:
+    case LRU:
         deleteNode(&core.usedHead, &core.usedTail, f);
         pushBackNode(&core.usedHead, &core.usedTail, f);
+        break;
+    case CLOCK:
+        core.clockHand = f->next != NULL ? f->next : core.usedHead;
+        break;
     }
 }
 
 static void onAccess(Frame *f) //页框被访问
 {
-    if (core.policy == LRU && f != core.usedTail) {
-        deleteNode(&core.usedHead, &core.usedTail, f);
-        pushBackNode(&core.usedHead, &core.usedTail, f);
-    } else if (core.policy == CLOCK) {
+    switch (core.policy) {
+    case FIFO:
+        break;
+    case LRU:
+        if (f != core.usedTail) {
+            deleteNode(&core.usedHead, &core.usedTail, f);
+            pushBackNode(&core.usedHead, &core.usedTail, f);
+        }
+        break;
+    case CLOCK:
         f->info |= REF_MASK;
+        break;
     }
 }
 
@@ -172,22 +189,32 @@ static void onRelease(Frame *f) //页框在进程销毁时被释放
 {
     Frame *next = f->next;
     deleteNode(&core.usedHead, &core.usedTail, f);
-    if (core.clockHand == f) {
-        core.clockHand = next != NULL ? next : core.usedHead;
+    switch (core.policy) {
+    case CLOCK:
+        if (core.clockHand == f) {
+            core.clockHand = next != NULL ? next : core.usedHead;
+        }
+        break;
+    default:
+        break;
     }
 }
 
 static Frame *selectVictim(void) //按照置换算法，选择页框换出
 {
-    if (core.policy != CLOCK) {
+    switch (core.policy) {
+    case FIFO:
+    case LRU:
         return core.usedHead;
+    case CLOCK:
+        while (core.clockHand->info & REF_MASK) {
+            Frame *f = core.clockHand;
+            f->info &= ~(size_t)REF_MASK;
+            core.clockHand = f->next != NULL ? f->next : core.usedHead;
+        }
+        return core.clockHand;
     }
-    while (core.clockHand->info & REF_MASK) {
-        Frame *f = core.clockHand;
-        f->info &= ~(size_t)REF_MASK;
-        core.clockHand = f->next != NULL ? f->next : core.usedHead;
-    }
-    return core.clockHand;
+    return NULL;
 }
 
 //物理页框管理
@@ -430,6 +457,7 @@ int createProcess(const Program *program) //创建进程
         process->pages[page] = (uint32_t)slot;
         ++process->pageCount;
     }
+    //在外存对换槽装载程序
     if (!loadProgram(process, program)) {
         destroy(process);
         return CREATE_IO;
