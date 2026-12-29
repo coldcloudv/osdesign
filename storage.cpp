@@ -179,7 +179,7 @@ void showState(std::ostream &out, const State &state)
     }
     for (size_t index = 0; index < state.processCount; ++index) {
         const auto &process = state.processes[index];
-        out << "P" << process.pid << " page table\n";
+        out << "P" << process.pid << " PC=" << process.pc << " page table\n";
         out << "Page  Present  Frame  Swap slot\n";
         for (size_t page = 0; page < process.pageCount; ++page) {
             const auto &entry = process.pages[page];

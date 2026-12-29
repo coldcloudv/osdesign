@@ -50,12 +50,19 @@ static inline int testBit(const uint64_t *map, size_t index)
     return (int)((map[index / WORD_BITS] >> (index % WORD_BITS)) & 1u);
 }
 
+enum { INSTRUCTION_SIZE = 4 };
+
 typedef struct Command {
     char op;
     size_t address;
     uint8_t value;
-    struct Command *next;
 } Command;
+
+typedef struct {
+    size_t codeSize;
+    size_t dataSize;
+    uint8_t *code;
+} Program;
 
 typedef struct {
     void *context;
@@ -78,6 +85,13 @@ typedef struct {
 } FrameInfo;
 
 typedef struct {
+    size_t address;
+    size_t frame;
+    int fault;
+    FrameInfo victim; /* pid == 0 means no eviction. */
+} AccessInfo;
+
+typedef struct {
     size_t tick;
     uint64_t frameMap[FRAME_MAP_SIZE];
     uint64_t swapMap[SLOT_MAP_SIZE];
@@ -93,6 +107,7 @@ typedef struct {
 
 typedef struct {
     int pid;
+    size_t pc;
     size_t pageCount;
     PageState pages[MAX_VIRTUAL_PAGES];
 } ProcessState;
@@ -122,12 +137,12 @@ typedef enum {
 typedef struct {
     size_t tick;
     int pid;
+    size_t pc;
     char op;
     size_t address;
     uint8_t value;
-    size_t frame;
-    int fault;
-    FrameInfo victim; /* pid == 0 means no eviction. */
+    AccessInfo fetch;
+    AccessInfo access;
     int sliceEnded;
     int finished;
     int hadProcesses; /* Used when stopping. */
@@ -136,8 +151,9 @@ typedef struct {
 } StepResult;
 
 int init(DiskIo disk);
-/* Copies count commands and returns a positive process ID or a CreateError. */
-int createProcess(size_t virtualSize, const Command *commands, size_t count);
+int compileProgram(size_t dataSize, const Command *commands, size_t count, Program *program); //编译源程序，成功返回0，失败返回CreateError
+void freeProgram(Program *program); //释放可执行程序占用的实机内存
+int createProcess(const Program *program); //根据可执行程序创建进程，返回PID或CreateError
 StepStatus step(StepAction action, StepResult *out);
 
 #ifdef __cplusplus

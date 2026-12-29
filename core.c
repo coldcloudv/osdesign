@@ -6,6 +6,8 @@
 
 _Static_assert(PAGE_BITS >= 0 && FRAME_BITS >= 0 && SLOT_BITS >= 0, "Invalid bit width");
 _Static_assert(SLOT_BITS + FRAME_BITS < 32, "Page table entry exceeds 32 bits");
+_Static_assert(PAGE_SIZE % INSTRUCTION_SIZE == 0, "Instructions must fit within a page");
+_Static_assert(MAX_VIRTUAL_SIZE <= UINT16_MAX + 1u, "Instruction addresses must fit in 16 bits");
 _Static_assert(MAX_VIRTUAL_PAGES > 0 && MAX_PROCESS_COUNT > 0 && TIME_SLICE > 0,
                "Process limits and time slice must be positive");
 _Static_assert(MAX_VIRTUAL_PAGES <= INT_MAX / PAGE_SIZE &&
@@ -17,8 +19,7 @@ typedef struct PCB {
     size_t virtualSize;
     size_t pageCount;
     uint32_t *pages;
-    Command *scriptHead;
-    Command *nextCmd;
+    size_t pc;
     struct PCB *next;
 } PCB;
 
@@ -27,6 +28,7 @@ _Static_assert((int)REPLACE_POLICY == FIFO || (int)REPLACE_POLICY == LRU ||
                "Invalid page replacement policy");
 
 enum { REF_MASK = 1u };
+enum { OP_READ = 1, OP_WRITE = 2, OP_HALT = 3 };
 
 typedef struct Frame {
     PCB *owner;
@@ -237,7 +239,7 @@ static int evictFrame(Frame *f) //换出页面
     return 1;
 }
 
-static Frame *getFrame(StepResult *out) //申请可用页框，空闲链表为空时需要换出页面
+static Frame *getFrame(AccessInfo *out) //申请可用页框，空闲链表为空时需要换出页面
 {
     if (core.freeHead != NULL) {
         Frame *f = popSNode(&core.freeHead);
@@ -255,7 +257,7 @@ static Frame *getFrame(StepResult *out) //申请可用页框，空闲链表为�
 }
 
 //内存页面访问和管理
-static int loadPage(PCB *process, size_t page, StepResult *out) //缺页中断
+static int loadPage(PCB *process, size_t page, AccessInfo *out) //缺页中断
 {
     size_t slot = process->pages[page] & SLOT_MASK;
     uint8_t incoming[PAGE_SIZE];
@@ -273,23 +275,41 @@ static int loadPage(PCB *process, size_t page, StepResult *out) //缺页中断
     return 1;
 }
 
-static int accessMemory(PCB *process, const Command *cmd, StepResult *out) //按照当前机器指令访存
+static int translate(PCB *process, size_t address, size_t *physical, AccessInfo *out) //虚拟地址转换为物理地址，必要时触发缺页中断
 {
-    size_t page = cmd->address >> PAGE_BITS;
-    size_t offset = cmd->address & OFFSET_MASK;
-    uint8_t *cell;
+    size_t page = address >> PAGE_BITS;
+    size_t offset = address & OFFSET_MASK;
 
+    out->address = address;
     out->fault = (process->pages[page] & PRESENT_MASK) == 0;
     if (out->fault && !loadPage(process, page, out)) {
         return 0;
     }
     out->frame = (process->pages[page] & FRAME_MASK) >> SLOT_BITS;
-    cell = &core.memory[out->frame * PAGE_SIZE + offset];
-    if (cmd->op == 'W') {
-        *cell = cmd->value;
-    }
-    out->value = *cell;
+    *physical = out->frame * PAGE_SIZE + offset;
     onAccess(&core.frames[out->frame]);
+    return 1;
+}
+
+static int readMemory(PCB *process, size_t address, uint8_t *bytes, size_t size, AccessInfo *out) //读取同一页面内指定长度的数据
+{
+    size_t physical;
+    if (address >= process->virtualSize || size > process->virtualSize - address ||
+        size > PAGE_SIZE - (address & OFFSET_MASK) || !translate(process, address, &physical, out)) {
+        return 0;
+    }
+    memcpy(bytes, core.memory + physical, size);
+    return 1;
+}
+
+static int writeMemory(PCB *process, size_t address, const uint8_t *bytes, size_t size, AccessInfo *out) //写入同一页面内指定长度的数据
+{
+    size_t physical;
+    if (address >= process->virtualSize || size > process->virtualSize - address ||
+        size > PAGE_SIZE - (address & OFFSET_MASK) || !translate(process, address, &physical, out)) {
+        return 0;
+    }
+    memcpy(core.memory + physical, bytes, size);
     return 1;
 }
 
@@ -331,7 +351,6 @@ static void destroy(PCB *process) //销毁进程
     if (process->pid > 0) {
         clearBit(core.pidMap, (size_t)process->pid - 1);
     }
-    free(process->scriptHead);
     free(process->pages);
     free(process);
 }
@@ -347,20 +366,43 @@ static void clearProcesses(void) //全程序停止运行前销毁所有动态内
     }
 }
 
-int createProcess(size_t virtualSize, const Command *commands, size_t count) //创建进程
+static int loadProgram(PCB *process, const Program *program) //装载可执行程序，将代码和清零的数据空间按页写入外存对换槽
+{
+    for (size_t page = 0; page < process->pageCount; ++page) {
+        uint8_t bytes[PAGE_SIZE] = {0};
+        size_t offset = page * PAGE_SIZE;
+        if (offset < program->codeSize) {
+            size_t size = program->codeSize - offset;
+            memcpy(bytes, program->code + offset, size < PAGE_SIZE ? size : PAGE_SIZE);
+        }
+        size_t slot = process->pages[page] & SLOT_MASK;
+        if (!core.disk.writePage(core.disk.context, slot, bytes)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int createProcess(const Program *program) //创建进程
 {
     PCB *process;
     size_t pageCount;
-    const uint8_t zeroPage[PAGE_SIZE] = {0};
     //校验
-    if (core.disk.writePage == NULL || virtualSize == 0 ||
-        virtualSize > MAX_VIRTUAL_SIZE || commands == NULL || count == 0 ||
-        count > SIZE_MAX / sizeof(*commands)) {
+    if (core.disk.writePage == NULL || program == NULL || program->code == NULL ||
+        program->codeSize == 0 || program->codeSize % INSTRUCTION_SIZE != 0 ||
+        program->codeSize > MAX_VIRTUAL_SIZE || program->dataSize > MAX_VIRTUAL_SIZE - program->codeSize) {
         return CREATE_INVALID;
     }
-    for (size_t index = 0; index < count; ++index) {
-        if ((commands[index].op != 'R' && commands[index].op != 'W') ||
-            commands[index].address >= virtualSize) {
+    size_t virtualSize = program->codeSize + program->dataSize;
+    for (size_t pc = 0; pc < program->codeSize; pc += INSTRUCTION_SIZE) {
+        const uint8_t *bytes = program->code + pc;
+        size_t address = ((size_t)bytes[1] << 8) | bytes[2];
+        if (pc + INSTRUCTION_SIZE == program->codeSize) {
+            if (bytes[0] != OP_HALT) {
+                return CREATE_INVALID;
+            }
+        } else if ((bytes[0] != OP_READ && bytes[0] != OP_WRITE) ||
+                   address < program->codeSize || address >= virtualSize) {
             return CREATE_INVALID;
         }
     }
@@ -369,12 +411,12 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
     if (process == NULL) {
         return CREATE_MEMORY;
     }
-    //分配指令内存以及页表，注意指令内存是连续空间，采用简便的实现
+    //分配页表
+    process->pc = 0;
     process->virtualSize = virtualSize;
     pageCount = (process->virtualSize + PAGE_SIZE - 1) / PAGE_SIZE;
     process->pages = malloc(pageCount * sizeof(*process->pages));
-    process->scriptHead = malloc(count * sizeof(*process->scriptHead));
-    if (process->pages == NULL || process->scriptHead == NULL) {
+    if (process->pages == NULL) {
         destroy(process);
         return CREATE_MEMORY;
     }
@@ -387,19 +429,10 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
         }
         process->pages[page] = (uint32_t)slot;
         ++process->pageCount;
-        if (!core.disk.writePage(core.disk.context, slot, zeroPage)) {
-            destroy(process);
-            return CREATE_IO;
-        }
     }
-    //初始化指令
-    for (size_t index = 0; index < count; ++index) {
-        Command *node = &process->scriptHead[index];
-        *node = (Command){commands[index].op, commands[index].address,
-                          commands[index].value, NULL};
-        if (index + 1 < count) {
-            node->next = node + 1;
-        }
+    if (!loadProgram(process, program)) {
+        destroy(process);
+        return CREATE_IO;
     }
     //分配PID
     size_t pidIndex = allocBit(core.pidMap, MAX_PROCESS_COUNT);
@@ -408,7 +441,6 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
         return CREATE_PID_FULL;
     }
     process->pid = (int)pidIndex + 1;
-    process->nextCmd = process->scriptHead;
     enqueue(process);
     return process->pid;
 }
@@ -445,6 +477,7 @@ static void captureProcess(State *state, const PCB *process) //追加当前进�
     ProcessState *out = &state->processes[state->processCount++];
 
     out->pid = process->pid;
+    out->pc = process->pc;
     out->pageCount = process->pageCount;
     for (size_t page = 0; page < process->pageCount; ++page) {
         uint32_t entry = process->pages[page];
@@ -470,10 +503,34 @@ static void inspect(State *state) //获取系统状态以供输出
     }
 }
 
+static int execute(PCB *process, StepResult *out) //取指、译码并执行当前机器指令，记录执行结果
+{
+    uint8_t bytes[INSTRUCTION_SIZE];
+    out->pc = process->pc;
+    if (!readMemory(process, process->pc, bytes, INSTRUCTION_SIZE, &out->fetch)) {
+        return 0;
+    }
+    out->address = ((size_t)bytes[1] << 8) | bytes[2];
+    switch (bytes[0]) {
+    case OP_READ:
+        out->op = 'R';
+        return readMemory(process, out->address, &out->value, 1, &out->access);
+    case OP_WRITE:
+        out->op = 'W';
+        out->value = bytes[3];
+        return writeMemory(process, out->address, &out->value, 1, &out->access);
+    case OP_HALT:
+        out->op = 'H';
+        out->finished = 1;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 StepStatus step(StepAction action, StepResult *out) //执行下一条指令、获取系统状态或停止运行
 {
     PCB *process;
-    Command *cmd;
 
     *out = (StepResult){0};
     out->tick = core.tick;
@@ -498,28 +555,81 @@ StepStatus step(StepAction action, StepResult *out) //执行下一条指令、�
     if (process == NULL) {
         return STEP_IDLE;
     }
-    //执行进程下一条指令（访存指令）
-    cmd = process->nextCmd;
+    //执行进程下一条指令
     out->pid = process->pid;
-    out->op = cmd->op;
-    out->address = cmd->address;
-    if (!accessMemory(process, cmd, out)) {
+    if (!execute(process, out)) {
         return STEP_IO;
     }
     //执行完毕，更新系统计时，更新指令指针
     out->tick = ++core.tick;
-    process->nextCmd = cmd->next;
     --core.ticksLeft;
-    if (process->nextCmd == NULL) { //进程结束退出
-        out->finished = 1;
+    if (out->finished) { //进程结束退出
         capture(&out->snapshot);
         inspect(&out->state);
         destroy(process);
         core.current = NULL;
-    } else if (core.ticksLeft == 0) {
-        out->sliceEnded = 1;
-        enqueue(process);
-        core.current = NULL;
+    } else {
+        process->pc += INSTRUCTION_SIZE;
+        if (core.ticksLeft == 0) {
+            out->sliceEnded = 1;
+            enqueue(process);
+            core.current = NULL;
+        }
     }
     return STEP_DONE;
+}
+
+//程序编译
+static int checkProgram(size_t dataSize, const Command *commands, size_t count) //检查指令序列、数据相对地址及程序大小
+{
+    if (commands == NULL || count == 0 || count > MAX_VIRTUAL_SIZE / INSTRUCTION_SIZE ||
+        dataSize > MAX_VIRTUAL_SIZE - count * INSTRUCTION_SIZE || commands[count - 1].op != 'H') {
+        return 0;
+    }
+    for (size_t i = 0; i < count - 1; ++i) {
+        if ((commands[i].op != 'R' && commands[i].op != 'W') || commands[i].address >= dataSize) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void relocate(Command *cmd, size_t codeSize) //对访存指令中的数据地址进行重定位
+{
+    if (cmd->op != 'H') {
+        cmd->address += codeSize;
+    }
+}
+
+static void encodeInstruction(const Command *cmd, uint8_t *bytes) //将指令编码为4B二进制机器指令，地址高字节在前
+{
+    bytes[0] = cmd->op == 'R' ? OP_READ : cmd->op == 'W' ? OP_WRITE : OP_HALT;
+    bytes[1] = cmd->op == 'H' ? 0 : (uint8_t)(cmd->address >> 8);
+    bytes[2] = cmd->op == 'H' ? 0 : (uint8_t)cmd->address;
+    bytes[3] = cmd->op == 'W' ? cmd->value : 0;
+}
+
+int compileProgram(size_t dataSize, const Command *commands, size_t count, Program *program) //编译源程序，生成可执行程序
+{
+    if (program == NULL || !checkProgram(dataSize, commands, count)) {
+        return CREATE_INVALID;
+    }
+    size_t codeSize = count * INSTRUCTION_SIZE;
+    uint8_t *code = malloc(codeSize);
+    if (code == NULL) {
+        return CREATE_MEMORY;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        Command cmd = commands[i];
+        relocate(&cmd, codeSize);
+        encodeInstruction(&cmd, code + i * INSTRUCTION_SIZE);
+    }
+    *program = (Program){codeSize, dataSize, code};
+    return 0;
+}
+
+void freeProgram(Program *program) //释放可执行程序占用的实机内存
+{
+    free(program->code);
+    *program = (Program){0};
 }

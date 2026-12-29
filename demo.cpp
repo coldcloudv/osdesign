@@ -23,20 +23,20 @@ static bool readNumber(std::istream &in, size_t &value)
 
 static void submit(std::istream &in)
 {
-    size_t virtualSize;
+    size_t dataSize;
     std::string op;
     std::vector<Command> commands;
 
-    if (!readNumber(in, virtualSize)) {
-        std::cout << "Usage: C <virtual bytes> <R address | W address value> ...\n";
+    if (!readNumber(in, dataSize)) {
+        std::cout << "Usage: C <data bytes> [R offset | W offset value] ... H\n";
         return;
     }
     while (in >> op) {
         Command cmd{};
         size_t value = 0;
-        if ((op != "R" && op != "W") || !readNumber(in, cmd.address) ||
-            (op == "W" && (!readNumber(in, value) || value > UINT8_MAX))) {
-            std::cout << "Invalid command. Use R <address> or W <address> <0..255>.\n";
+        if (op != "H" && ((op != "R" && op != "W") || !readNumber(in, cmd.address) ||
+                          (op == "W" && (!readNumber(in, value) || value > UINT8_MAX)))) {
+            std::cout << "Invalid command. Use R <offset>, W <offset> <0..255>, or H.\n";
             return;
         }
         cmd.op = op.front();
@@ -44,10 +44,23 @@ static void submit(std::istream &in)
         commands.push_back(cmd);
     }
 
-    const int pid = createProcess(virtualSize, commands.data(), commands.size());
+    Program program{};
+    const int status = compileProgram(dataSize, commands.data(), commands.size(), &program);
+    if (status == CREATE_INVALID) {
+        std::cout << "Use exactly one H at the end. Offsets must be within the data area.\n"
+                  << "Code (" << INSTRUCTION_SIZE << " bytes per instruction including H) and data "
+                  << "must fit in " << MAX_VIRTUAL_SIZE << " bytes.\n";
+        return;
+    }
+    if (status != 0) {
+        std::cerr << "Unable to allocate the program.\n";
+        return;
+    }
+    const int pid = createProcess(&program);
+    freeProgram(&program);
     switch (pid) {
     case CREATE_INVALID:
-        std::cout << "Invalid process size, empty script, or address outside the process.\n";
+        std::cout << "Invalid executable program.\n";
         break;
     case CREATE_FULL:
         std::cout << "Insufficient free swap slots.\n";
@@ -67,23 +80,37 @@ static void submit(std::istream &in)
     }
 }
 
-static void showStep(const StepResult &result)
+static void showAccess(const AccessInfo &access) //输出一次访存的地址转换、缺页及页面置换信息
 {
-    std::cout << "[" << result.tick << "] P" << result.pid << ' ' << result.op << ' '
-              << result.address << " = " << static_cast<unsigned>(result.value)
-              << "  frame " << result.frame;
-    if (result.fault) {
+    std::cout << "VA " << access.address << " (page " << (access.address >> PAGE_BITS)
+              << ") -> frame " << access.frame << ", PA "
+              << access.frame * PAGE_SIZE + (access.address & OFFSET_MASK);
+    if (access.fault) {
         std::cout << "  page fault";
     }
-    if (result.victim.pid != 0) {
-        std::cout << "  evicted P" << result.victim.pid << " page " << result.victim.page;
+    if (access.victim.pid != 0) {
+        std::cout << "  evicted P" << access.victim.pid << " page " << access.victim.page;
+    }
+    std::cout << '\n';
+}
+
+static void showStep(const StepResult &result)
+{
+    std::cout << "[" << result.tick << "] P" << result.pid << " PC=" << result.pc << ' ' << result.op;
+    if (result.op != 'H') {
+        std::cout << ' ' << result.address << " = " << static_cast<unsigned>(result.value);
     }
     if (result.finished) {
         std::cout << "  finished";
     } else if (result.sliceEnded) {
         std::cout << "  slice complete";
     }
-    std::cout << '\n';
+    std::cout << "\n  Fetch  ";
+    showAccess(result.fetch);
+    if (result.op != 'H') {
+        std::cout << "  Data   ";
+        showAccess(result.access);
+    }
 }
 
 static void showLiveState(const char *action)
@@ -105,7 +132,7 @@ static int run()
         std::cerr << "Unable to initialize " << SWAP_PATH << '\n';
         return 1;
     }
-    std::cout << "S  step | C <virtual bytes> <R address | W address value> ... | E  end\n"
+    std::cout << "S  step | C <data bytes> [R offset | W offset value] ... H | E  end\n"
               << "M  physical memory | D  swap contents\n";
     std::cout << "Bitmaps: 0 = free, 1 = occupied.\n";
     while (std::getline(std::cin, line)) {
@@ -120,7 +147,7 @@ static int run()
             continue;
         }
         if ((action != "S" && action != "E" && action != "M" && action != "D") || (in >> extra)) {
-            std::cout << "Expected S, C <virtual bytes> <commands>, M, D, or E.\n";
+            std::cout << "Expected S, C <data bytes> [commands] H, M, D, or E.\n";
             continue;
         }
         if (action == "E") {
