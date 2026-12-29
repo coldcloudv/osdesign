@@ -217,10 +217,10 @@ static void unbindFrame(Frame *f) //仅清除归属关系，置换信息info
 static void releaseFrame(Frame *f) //销毁页面，适用于进程终止释放页框资源
 {
     size_t frameIndex = f - core.frames;
-    onRelease(f);
     unbindFrame(f);
     clearBit(core.frameMap, frameIndex);
     memset(core.memory + frameIndex * PAGE_SIZE, 0, PAGE_SIZE);
+    onRelease(f);
     pushSNode(&core.freeHead, f);
 }
 
@@ -233,6 +233,7 @@ static int evictFrame(Frame *f) //换出页面
         return 0;
     }
     unbindFrame(f);
+    onReplace(f);
     return 1;
 }
 
@@ -250,11 +251,49 @@ static Frame *getFrame(StepResult *out) //申请可用页框，空闲链表为�
         return NULL;
     }
     out->victim = victim;
-    onReplace(f);
     return f;
 }
 
-//具体操作函数
+//内存页面访问和管理
+static int loadPage(PCB *process, size_t page, StepResult *out) //缺页中断
+{
+    size_t slot = process->pages[page] & SLOT_MASK;
+    uint8_t incoming[PAGE_SIZE];
+
+    if (!core.disk.readPage(core.disk.context, slot, incoming)) {
+        return 0;
+    }
+    Frame *f = getFrame(out);
+    if (f == NULL) {
+        return 0;
+    }
+
+    memcpy(core.memory + (f - core.frames) * PAGE_SIZE, incoming, PAGE_SIZE);
+    bindFrame(f, process, page);
+    return 1;
+}
+
+static int accessMemory(PCB *process, const Command *cmd, StepResult *out) //按照当前机器指令访存
+{
+    size_t page = cmd->address >> PAGE_BITS;
+    size_t offset = cmd->address & OFFSET_MASK;
+    uint8_t *cell;
+
+    out->fault = (process->pages[page] & PRESENT_MASK) == 0;
+    if (out->fault && !loadPage(process, page, out)) {
+        return 0;
+    }
+    out->frame = (process->pages[page] & FRAME_MASK) >> SLOT_BITS;
+    cell = &core.memory[out->frame * PAGE_SIZE + offset];
+    if (cmd->op == 'W') {
+        *cell = cmd->value;
+    }
+    out->value = *cell;
+    onAccess(&core.frames[out->frame]);
+    return 1;
+}
+
+//进程管理
 static void enqueue(PCB *process) //进程入就绪队列队尾
 {
     process->next = NULL;
@@ -306,18 +345,6 @@ static void clearProcesses(void) //全程序停止运行前销毁所有动态内
     while (core.readyHead != NULL) {
         destroy(dequeue());
     }
-}
-
-int init(DiskIo disk) //初始化内核
-{
-    if (disk.readPage == NULL || disk.writePage == NULL) {
-        return 0;
-    }
-    clearProcesses();
-    core = (Core){0};
-    core.disk = disk;
-    initFrames();
-    return 1;
 }
 
 int createProcess(size_t virtualSize, const Command *commands, size_t count) //创建进程
@@ -386,44 +413,19 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
     return process->pid;
 }
 
-static int loadPage(PCB *process, size_t page, StepResult *out) //缺页中断
+//核心管理，运行，交互
+int init(DiskIo disk) //初始化内核
 {
-    size_t slot = process->pages[page] & SLOT_MASK;
-    uint8_t incoming[PAGE_SIZE];
-
-    if (!core.disk.readPage(core.disk.context, slot, incoming)) {
+    
+    if (disk.readPage == NULL || disk.writePage == NULL) {
         return 0;
     }
-    Frame *f = getFrame(out);
-    if (f == NULL) {
-        return 0;
-    }
-
-    memcpy(core.memory + (f - core.frames) * PAGE_SIZE, incoming, PAGE_SIZE);
-    bindFrame(f, process, page);
+    clearProcesses();
+    core = (Core){0};
+    core.disk = disk;
+    initFrames();
     return 1;
 }
-
-static int accessMemory(PCB *process, const Command *cmd, StepResult *out) //按照当前机器指令访存
-{
-    size_t page = cmd->address >> PAGE_BITS;
-    size_t offset = cmd->address & OFFSET_MASK;
-    uint8_t *cell;
-
-    out->fault = (process->pages[page] & PRESENT_MASK) == 0;
-    if (out->fault && !loadPage(process, page, out)) {
-        return 0;
-    }
-    out->frame = (process->pages[page] & FRAME_MASK) >> SLOT_BITS;
-    cell = &core.memory[out->frame * PAGE_SIZE + offset];
-    if (cmd->op == 'W') {
-        *cell = cmd->value;
-    }
-    out->value = *cell;
-    onAccess(&core.frames[out->frame]);
-    return 1;
-}
-
 static void capture(Snapshot *snapshot) //获取内核快照，包含物理内存数据和两张位示图，对换区数据由外围程序读取
 {
     snapshot->tick = core.tick;
