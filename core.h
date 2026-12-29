@@ -8,6 +8,12 @@
 extern "C" {
 #endif
 
+typedef enum {
+    FIFO,
+    LRU,
+    CLOCK
+} Policy;
+
 /* 基础参数 */
 enum {
     PAGE_BITS = 4,
@@ -15,7 +21,8 @@ enum {
     SLOT_BITS = 5,
     MAX_VIRTUAL_PAGES = 16,
     MAX_PROCESS_COUNT = 64,
-    TIME_SLICE = 2
+    TIME_SLICE = 2,
+    REPLACE_POLICY = FIFO //页面置换算法，可选FIFO、LRU、CLOCK
 };
 
 /* 派生参数。页表项从低到高依次存放对换槽号、页框号和存在位。 */

@@ -22,9 +22,18 @@ typedef struct PCB {
     struct PCB *next;
 } PCB;
 
-typedef struct {
+_Static_assert((int)REPLACE_POLICY == FIFO || (int)REPLACE_POLICY == LRU ||
+               (int)REPLACE_POLICY == CLOCK,
+               "Invalid page replacement policy");
+
+enum { REF_MASK = 1u };
+
+typedef struct Frame {
     PCB *owner;
     size_t page;
+    struct Frame *prev;
+    struct Frame *next;
+    size_t info;
 } Frame;
 
 typedef struct {
@@ -37,29 +46,29 @@ typedef struct {
     uint64_t pidMap[PID_MAP_SIZE];
     uint64_t frameMap[FRAME_MAP_SIZE];
     uint64_t swapMap[SLOT_MAP_SIZE];
-    Frame frames[FRAME_COUNT]; 
-    size_t fifo[FRAME_COUNT]; //FIFO置换算法队列采用循环顺序表数据结构
-    size_t fifoHead;
-    size_t fifoCount;
+    Frame frames[FRAME_COUNT];
+    Frame *freeHead;
+    Frame *usedHead;
+    Frame *usedTail;
+    Policy policy;
+    Frame *clockHand;
     uint8_t memory[MEMORY_SIZE];
 } Core;
 
 static Core core;
 
 //工具函数
-
-
-static void setBit(uint64_t *map, size_t index)
+static void setBit(uint64_t *map, size_t index) //将位示图的指定位设为1
 {
     map[index / WORD_BITS] |= UINT64_C(1) << (index % WORD_BITS);
 }
 
-static void clearBit(uint64_t *map, size_t index)
+static void clearBit(uint64_t *map, size_t index) //位示图指定位清0
 {
     map[index / WORD_BITS] &= ~(UINT64_C(1) << (index % WORD_BITS));
 }
 
-static size_t findFree(const uint64_t *map, size_t count)
+static size_t findFree(const uint64_t *map, size_t count) //从bitmap中找到一个空闲位置
 {
     for (size_t base = 0; base < count; base += WORD_BITS) {
         if (map[base / WORD_BITS] == UINT64_MAX) {
@@ -74,7 +83,7 @@ static size_t findFree(const uint64_t *map, size_t count)
     return count;
 }
 
-static size_t allocBit(uint64_t *map, size_t count)
+static size_t allocBit(uint64_t *map, size_t count) //从位示图中找到一个空闲位置并置1
 {
     size_t index = findFree(map, count);
     if (index < count) {
@@ -83,8 +92,170 @@ static size_t allocBit(uint64_t *map, size_t count)
     return index;
 }
 
+//分页内存管理数据结构及其函数
+//双链表管理
+static void deleteNode(Frame **head, Frame **tail, Frame *f) //从双向链表删除节点
+{
+    if (f->prev != NULL) {
+        f->prev->next = f->next;
+    } else {
+        *head = f->next;
+    }
+    if (f->next != NULL) {
+        f->next->prev = f->prev;
+    } else {
+        *tail = f->prev;
+    }
+    f->prev = NULL;
+    f->next = NULL;
+}
+
+static void pushBackNode(Frame **head, Frame **tail, Frame *f) //从双向链表尾部追加，适用于入队
+{
+    f->prev = *tail;
+    f->next = NULL;
+    if (*tail != NULL) {
+        (*tail)->next = f;
+    } else {
+        *head = f;
+    }
+    *tail = f;
+}
+
+//单链表（链表栈）管理
+static void pushSNode(Frame **head, Frame *f) //单链表入栈
+{
+    f->next = *head;
+    *head = f;
+}
+
+static Frame *popSNode(Frame **head) //单链表出栈
+{
+    Frame *f = *head;
+    *head = f->next;
+    f->next = NULL;
+    return f;
+}
+
+//置换算法管理
+static void onAllocate(Frame *f) //空闲页框被分配
+{
+    pushBackNode(&core.usedHead, &core.usedTail, f);
+    if (core.policy == CLOCK && core.clockHand == NULL) {
+        core.clockHand = f;
+    }
+}
+
+static void onReplace(Frame *f) //占用页框被换出
+{
+    if (core.policy == CLOCK) {
+        core.clockHand = f->next != NULL ? f->next : core.usedHead;
+    } else {
+        deleteNode(&core.usedHead, &core.usedTail, f);
+        pushBackNode(&core.usedHead, &core.usedTail, f);
+    }
+}
+
+static void onAccess(Frame *f) //页框被访问
+{
+    if (core.policy == LRU && f != core.usedTail) {
+        deleteNode(&core.usedHead, &core.usedTail, f);
+        pushBackNode(&core.usedHead, &core.usedTail, f);
+    } else if (core.policy == CLOCK) {
+        f->info |= REF_MASK;
+    }
+}
+
+static void onRelease(Frame *f) //页框在进程销毁时被释放
+{
+    Frame *next = f->next;
+    deleteNode(&core.usedHead, &core.usedTail, f);
+    if (core.clockHand == f) {
+        core.clockHand = next != NULL ? next : core.usedHead;
+    }
+}
+
+static Frame *selectVictim(void) //按照置换算法，选择页框换出
+{
+    if (core.policy != CLOCK) {
+        return core.usedHead;
+    }
+    while (core.clockHand->info & REF_MASK) {
+        Frame *f = core.clockHand;
+        f->info &= ~(size_t)REF_MASK;
+        core.clockHand = f->next != NULL ? f->next : core.usedHead;
+    }
+    return core.clockHand;
+}
+
+//物理页框管理
+static void initFrames(void) //初始化分页管理数据结构
+{
+    core.policy = (Policy)REPLACE_POLICY;
+    for (size_t i = FRAME_COUNT; i > 0; --i) {
+        pushSNode(&core.freeHead, &core.frames[i - 1]);
+    }
+}
+
+static void bindFrame(Frame *f, PCB *process, size_t page) //设置归属关系，位示图
+{
+    size_t frameIndex = f - core.frames;
+    f->owner = process;
+    f->page = page;
+    process->pages[page] |= ((uint32_t)frameIndex << SLOT_BITS) | PRESENT_MASK;
+    setBit(core.frameMap, frameIndex);
+}
+
+static void unbindFrame(Frame *f) //仅清除归属关系，置换信息info
+{
+    f->owner->pages[f->page] &= SLOT_MASK;
+    f->owner = NULL;
+    f->page = 0;
+    f->info = 0;
+}
+
+static void releaseFrame(Frame *f) //销毁页面，适用于进程终止释放页框资源
+{
+    size_t frameIndex = f - core.frames;
+    onRelease(f);
+    unbindFrame(f);
+    clearBit(core.frameMap, frameIndex);
+    memset(core.memory + frameIndex * PAGE_SIZE, 0, PAGE_SIZE);
+    pushSNode(&core.freeHead, f);
+}
+
+static int evictFrame(Frame *f) //换出页面
+{
+    //先将页面写回到外存对换槽，再清除归属关系和置换信息info。
+    size_t slot = f->owner->pages[f->page] & SLOT_MASK;
+    size_t index = f - core.frames;
+    if (!core.disk.writePage(core.disk.context, slot, core.memory + index * PAGE_SIZE)) {
+        return 0;
+    }
+    unbindFrame(f);
+    return 1;
+}
+
+static Frame *getFrame(StepResult *out) //申请可用页框，空闲链表为空时需要换出页面
+{
+    if (core.freeHead != NULL) {
+        Frame *f = popSNode(&core.freeHead);
+        onAllocate(f);
+        return f;
+    }
+
+    Frame *f = selectVictim();
+    FrameInfo victim = {f->owner->pid, f->page};
+    if (!evictFrame(f)) {
+        return NULL;
+    }
+    out->victim = victim;
+    onReplace(f);
+    return f;
+}
+
 //具体操作函数
-static void enqueue(PCB *process)
+static void enqueue(PCB *process) //进程入就绪队列队尾
 {
     process->next = NULL;
     if (core.readyTail != NULL) {
@@ -95,7 +266,7 @@ static void enqueue(PCB *process)
     core.readyTail = process;
 }
 
-static PCB *dequeue(void)
+static PCB *dequeue(void) //就绪队列队头进程出队
 {
     PCB *process = core.readyHead;
     if (process != NULL) {
@@ -108,38 +279,15 @@ static PCB *dequeue(void)
     return process;
 }
 
-static void pushFrame(size_t frame) // FIFO 页框入队
-{
-    size_t tail = (core.fifoHead + core.fifoCount) % FRAME_COUNT;
-    core.fifo[tail] = frame;
-    ++core.fifoCount;
-}
-
-static size_t popFrame(void) //FIFO 页框出队
-{
-    size_t frame = core.fifo[core.fifoHead];
-    core.fifoHead = (core.fifoHead + 1) % FRAME_COUNT;
-    --core.fifoCount;
-    return frame;
-}
-
 static void destroy(PCB *process) //销毁进程
 {
-    /* Rotate once through the queue, keeping surviving frames in FIFO order. */
-    size_t count = core.fifoCount;
-    for (size_t index = 0; index < count; ++index) {
-        size_t frame = popFrame();
-        if (core.frames[frame].owner == process) {
-            memset(core.memory + frame * PAGE_SIZE, 0, PAGE_SIZE);
-            core.frames[frame] = (Frame){0};
-            clearBit(core.frameMap, frame);
-        } else {
-            pushFrame(frame);
-        }
-    }
-
     for (size_t page = 0; page < process->pageCount; ++page) {
-        clearBit(core.swapMap, process->pages[page] & SLOT_MASK);
+        uint32_t entry = process->pages[page];
+        if (entry & PRESENT_MASK) {
+            size_t frame = (entry & FRAME_MASK) >> SLOT_BITS;
+            releaseFrame(&core.frames[frame]);
+        }
+        clearBit(core.swapMap, entry & SLOT_MASK);
     }
     if (process->pid > 0) {
         clearBit(core.pidMap, (size_t)process->pid - 1);
@@ -160,7 +308,7 @@ static void clearProcesses(void) //全程序停止运行前销毁所有动态内
     }
 }
 
-int init(DiskIo disk)
+int init(DiskIo disk) //初始化内核
 {
     if (disk.readPage == NULL || disk.writePage == NULL) {
         return 0;
@@ -168,6 +316,7 @@ int init(DiskIo disk)
     clearProcesses();
     core = (Core){0};
     core.disk = disk;
+    initFrames();
     return 1;
 }
 
@@ -225,6 +374,7 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
             node->next = node + 1;
         }
     }
+    //分配PID
     size_t pidIndex = allocBit(core.pidMap, MAX_PROCESS_COUNT);
     if (pidIndex == MAX_PROCESS_COUNT) {
         destroy(process);
@@ -238,33 +388,19 @@ int createProcess(size_t virtualSize, const Command *commands, size_t count) //�
 
 static int loadPage(PCB *process, size_t page, StepResult *out) //缺页中断
 {
-    uint32_t *entry = &process->pages[page];
-    size_t frame = findFree(core.frameMap, FRAME_COUNT);
+    size_t slot = process->pages[page] & SLOT_MASK;
     uint8_t incoming[PAGE_SIZE];
-    int evict = frame == FRAME_COUNT;
 
-    if (!core.disk.readPage(core.disk.context, *entry & SLOT_MASK, incoming)) {
+    if (!core.disk.readPage(core.disk.context, slot, incoming)) {
         return 0;
     }
-    if (evict) {
-        frame = core.fifo[core.fifoHead];
-        Frame old = core.frames[frame];
-        uint32_t *oldEntry = &old.owner->pages[old.page];
-        size_t slot = *oldEntry & SLOT_MASK;
-        if (!core.disk.writePage(core.disk.context, slot,
-                                 core.memory + frame * PAGE_SIZE)) {
-            return 0;
-        }
-        *oldEntry = (uint32_t)slot;
-        out->victim = (FrameInfo){old.owner->pid, old.page};
-        popFrame();
+    Frame *f = getFrame(out);
+    if (f == NULL) {
+        return 0;
     }
 
-    memcpy(core.memory + frame * PAGE_SIZE, incoming, PAGE_SIZE);
-    *entry = (*entry & SLOT_MASK) | ((uint32_t)frame << SLOT_BITS) | PRESENT_MASK;
-    core.frames[frame] = (Frame){process, page};
-    setBit(core.frameMap, frame);
-    pushFrame(frame);
+    memcpy(core.memory + (f - core.frames) * PAGE_SIZE, incoming, PAGE_SIZE);
+    bindFrame(f, process, page);
     return 1;
 }
 
@@ -284,10 +420,11 @@ static int accessMemory(PCB *process, const Command *cmd, StepResult *out) //按
         *cell = cmd->value;
     }
     out->value = *cell;
+    onAccess(&core.frames[out->frame]);
     return 1;
 }
 
-static void capture(Snapshot *snapshot) //获取快照，快照和下面状态区别在于包括内存和外存中的数据
+static void capture(Snapshot *snapshot) //获取内核快照，包含物理内存数据和两张位示图，对换区数据由外围程序读取
 {
     snapshot->tick = core.tick;
     memcpy(snapshot->frameMap, core.frameMap, sizeof(core.frameMap));
@@ -331,7 +468,7 @@ static void inspect(State *state) //获取系统状态以供输出
     }
 }
 
-StepStatus step(StepAction action, StepResult *out)
+StepStatus step(StepAction action, StepResult *out) //执行下一条指令、获取系统状态或停止运行
 {
     PCB *process;
     Command *cmd;
@@ -367,7 +504,7 @@ StepStatus step(StepAction action, StepResult *out)
     if (!accessMemory(process, cmd, out)) {
         return STEP_IO;
     }
-
+    //执行完毕，更新系统计时，更新指令指针
     out->tick = ++core.tick;
     process->nextCmd = cmd->next;
     --core.ticksLeft;
